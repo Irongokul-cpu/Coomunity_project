@@ -1,0 +1,6 @@
+{
+  "name": "SadakSetu — Civic Road & Waterlogging Reporting",
+  "description": "Public mobile road damage reporting and Road Safety Department operations dashboard for India.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
