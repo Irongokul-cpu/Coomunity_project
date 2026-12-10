@@ -3,10 +3,11 @@ import { ShieldCheck, Trash2, UserPlus, X } from 'lucide-react';
 import type { StaffMemberSummary } from '../../shared/authSchema';
 import { DEPARTMENT_TEAMS } from '../../shared/schema';
 import {
-  createStaffMember,
-  deleteStaffMember,
-  fetchStaffMembers,
-  updateStaffMember,
+  addAuthorizedStaffEmail,
+  fetchAuthorizedStaffList,
+  formatFirebaseErrorMessage,
+  removeAuthorizedStaffMember,
+  updateAuthorizedStaffStatus,
 } from '../api';
 
 interface StaffMembersModalProps {
@@ -16,7 +17,6 @@ interface StaffMembersModalProps {
 }
 
 export function StaffMembersModal({
-  staffToken,
   currentStaffId,
   onClose,
 }: StaffMembersModalProps) {
@@ -27,7 +27,6 @@ export function StaffMembersModal({
   const [displayName, setDisplayName] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [departmentUnit, setDepartmentUnit] = useState<string>(DEPARTMENT_TEAMS[0]);
-  const [password, setPassword] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState('');
@@ -36,16 +35,16 @@ export function StaffMembersModal({
     setLoading(true);
     setError('');
     try {
-      const list = await fetchStaffMembers(staffToken);
+      const list = await fetchAuthorizedStaffList();
       setMembers(list);
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Unable to load authorized staff members.'
+        formatFirebaseErrorMessage(err, 'Unable to load authorized staff members.')
       );
     } finally {
       setLoading(false);
     }
-  }, [staffToken]);
+  }, []);
 
   useEffect(() => {
     loadMembers();
@@ -56,24 +55,24 @@ export function StaffMembersModal({
     setActionError('');
     setSaving(true);
     try {
-      const created = await createStaffMember(
-        {
-          displayName,
-          identifier,
-          departmentUnit,
-          password,
-          isAdmin,
-        },
-        staffToken
-      );
-      setMembers((prev) => [...prev, created]);
+      const created = await addAuthorizedStaffEmail({
+        displayName,
+        identifier,
+        departmentUnit,
+        isAdmin,
+      });
+      setMembers((prev) => {
+        const filtered = prev.filter((m) => m.identifier !== created.identifier);
+        return [...filtered, created].sort((a, b) =>
+          a.identifier.localeCompare(b.identifier)
+        );
+      });
       setDisplayName('');
       setIdentifier('');
-      setPassword('');
       setIsAdmin(false);
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Unable to add authorized staff member.'
+        formatFirebaseErrorMessage(err, 'Unable to add authorized staff member.')
       );
     } finally {
       setSaving(false);
@@ -83,15 +82,16 @@ export function StaffMembersModal({
   const handleToggleActive = async (member: StaffMemberSummary) => {
     setActionError('');
     try {
-      const updated = await updateStaffMember(
-        member.id,
-        { active: !member.active },
-        staffToken
+      const nextActive = !member.active;
+      await updateAuthorizedStaffStatus(member.identifier, { active: nextActive });
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.identifier === member.identifier ? { ...m, active: nextActive } : m
+        )
       );
-      setMembers((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Unable to update member access.'
+        formatFirebaseErrorMessage(err, 'Unable to update member access.')
       );
     }
   };
@@ -99,11 +99,13 @@ export function StaffMembersModal({
   const handleDelete = async (member: StaffMemberSummary) => {
     setActionError('');
     try {
-      await deleteStaffMember(member.id, staffToken);
-      setMembers((prev) => prev.filter((m) => m.id !== member.id));
+      await removeAuthorizedStaffMember(member.identifier);
+      setMembers((prev) =>
+        prev.filter((m) => m.identifier !== member.identifier)
+      );
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : 'Unable to remove member.'
+        formatFirebaseErrorMessage(err, 'Unable to remove member.')
       );
     }
   };
@@ -127,7 +129,7 @@ export function StaffMembersModal({
               <span>Authorized Department Members</span>
             </h2>
             <p className="mt-0.5 text-xs text-slate-600">
-              Only active staff accounts listed here (or emails in STAFF_ALLOWED_EMAILS) can access the Department Dashboard.
+              Only active government official emails authorized in MongoDB can sign into the Department Dashboard.
             </p>
           </div>
           <button
@@ -149,7 +151,7 @@ export function StaffMembersModal({
           >
             <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
               <UserPlus className="h-3.5 w-3.5 text-blue-700" aria-hidden="true" />
-              <span>Add authorized staff member</span>
+              <span>Authorize government official email</span>
             </p>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -170,11 +172,11 @@ export function StaffMembersModal({
 
               <div>
                 <label htmlFor="member-email" className="block text-xs font-medium text-slate-700">
-                  Department email or officer ID
+                  Authorized Firebase email address
                 </label>
                 <input
                   id="member-email"
-                  type="text"
+                  type="email"
                   required
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
@@ -183,7 +185,7 @@ export function StaffMembersModal({
                 />
               </div>
 
-              <div>
+              <div className="sm:col-span-2">
                 <label htmlFor="member-unit" className="block text-xs font-medium text-slate-700">
                   Department unit
                 </label>
@@ -199,22 +201,6 @@ export function StaffMembersModal({
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div>
-                <label htmlFor="member-password" className="block text-xs font-medium text-slate-700">
-                  Assigned password (min 8 chars)
-                </label>
-                <input
-                  id="member-password"
-                  type="password"
-                  required
-                  minLength={8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Set password for this member"
-                  className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900"
-                />
               </div>
             </div>
 
@@ -235,7 +221,7 @@ export function StaffMembersModal({
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
               >
                 <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{saving ? 'Adding member...' : 'Add authorized member'}</span>
+                <span>{saving ? 'Authorizing...' : 'Authorize official email'}</span>
               </button>
             </div>
           </form>
@@ -260,12 +246,12 @@ export function StaffMembersModal({
               <p className="mt-2 text-xs text-red-700">{error}</p>
             ) : members.length === 0 ? (
               <p className="mt-2 text-xs text-slate-600">
-                No individual roster accounts yet (access is currently using the environment passcode). Add specific members above to assign individual logins.
+                No additional officials invited yet. Add an email above so they can sign in with their verified Google or Firebase Auth account.
               </p>
             ) : (
               <ul className="mt-2 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white">
                 {members.map((member) => {
-                  const isSelf = member.id === currentStaffId;
+                  const isSelf = member.id === currentStaffId || member.identifier === currentStaffId;
                   return (
                     <li
                       key={member.id}

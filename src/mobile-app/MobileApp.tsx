@@ -1,79 +1,85 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
+import React, { useEffect, useState } from 'react';
 import { Shield } from 'lucide-react';
 import type { AuthSession } from '../shared/authSchema';
 import type { PublicRoadReport } from '../shared/schema';
-import { fetchPublicReports } from './api';
+import {
+  formatFirebaseErrorMessage,
+  signOutFirebaseSession,
+  subscribeCitizenAuth,
+  subscribeToCitizenReports,
+} from './api';
 import { PublicAuthGate } from './components/PublicAuthGate';
 import { PublicMobileApp } from './components/PublicMobileApp';
+import { FirebaseErrorBoundary } from '../shared-ui/FirebaseErrorBoundary';
 
 export default function MobileApp() {
+  const [authReady, setAuthReady] = useState<boolean>(false);
   const [residentSession, setResidentSession] = useState<AuthSession | null>(null);
   const [publicReports, setPublicReports] = useState<PublicRoadReport[]>([]);
   const [publicLoading, setPublicLoading] = useState<boolean>(false);
   const [publicError, setPublicError] = useState<string>('');
-  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(false);
-
-  const googleMapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
+  const [listenerKey, setListenerKey] = useState<number>(0);
 
   useEffect(() => {
-    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    const unsubscribe = subscribeCitizenAuth((session) => {
+      setResidentSession(session);
+      setAuthReady(true);
+      if (!session) {
+        setPublicReports([]);
+        setPublicLoading(false);
+      }
+    });
+    return unsubscribe;
   }, []);
 
-  const loadPublic = useCallback(async (token: string) => {
+  const residentUid = residentSession?.user?.id ?? null;
+
+  useEffect(() => {
+    if (!authReady || !residentUid) return;
+
     setPublicLoading(true);
     setPublicError('');
-    try {
-      const data = await fetchPublicReports(token);
-      setPublicReports(data);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to load road reports.';
-      if (msg.toLowerCase().includes('session') || msg.toLowerCase().includes('sign-in')) {
-        setResidentSession(null);
-      }
-      setPublicError(msg);
-    } finally {
-      setPublicLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    if (residentSession?.token) {
-      loadPublic(residentSession.token);
-    }
-  }, [residentSession?.token, loadPublic]);
+    const unsubscribe = subscribeToCitizenReports(
+      residentUid,
+      (reports) => {
+        setPublicReports(Array.isArray(reports) ? reports : []);
+        setPublicLoading(false);
+        setPublicError('');
+      },
+      (err) => {
+        setPublicLoading(false);
+        setPublicError(
+          formatFirebaseErrorMessage(
+            err,
+            'Unable to sync road reports from server.'
+          )
+        );
+      }
+    );
+
+    return unsubscribe;
+  }, [authReady, residentUid, listenerKey]);
 
   const handleReportCreated = (newReport: PublicRoadReport) => {
-    setPublicReports((prev) => [newReport, ...prev]);
+    if (!newReport || !newReport.id) return;
+    setPublicReports((prev) => {
+      const safePrev = Array.isArray(prev) ? prev : [];
+      return safePrev.some((r) => r.id === newReport.id)
+        ? safePrev
+        : [newReport, ...safePrev];
+    });
   };
 
-  const handleResidentSignOut = () => {
+  const handleResidentSignOut = async () => {
+    await signOutFirebaseSession().catch(() => undefined);
     setResidentSession(null);
     setPublicReports([]);
     setPublicError('');
   };
 
-  const content = (
+  return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {mapsQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
       {/* Top Bar Contract: Brand wordmark — Concise links — 1 Primary portal link */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
@@ -109,38 +115,33 @@ export default function MobileApp() {
       </header>
 
       <main>
-        {residentSession ? (
-          <PublicMobileApp
-            residentUser={residentSession.user}
-            authToken={residentSession.token}
-            reports={publicReports}
-            loading={publicLoading}
-            error={publicError}
-            onRetryLoad={() => loadPublic(residentSession.token)}
-            onReportCreated={handleReportCreated}
-            onSignOut={handleResidentSignOut}
-          />
-        ) : (
-          <PublicAuthGate
-            onAuthenticated={(session) => setResidentSession(session)}
-          />
-        )}
+        <FirebaseErrorBoundary>
+          {!authReady ? (
+            <div className="mx-auto max-w-5xl px-4 py-12">
+              <div className="h-64 animate-pulse rounded-2xl border border-slate-200 bg-white" />
+            </div>
+          ) : residentSession?.user ? (
+            <PublicMobileApp
+              residentUser={residentSession.user}
+              authToken={residentSession.token}
+              reports={Array.isArray(publicReports) ? publicReports : []}
+              loading={publicLoading}
+              error={publicError}
+              onRetryLoad={() => setListenerKey((k) => k + 1)}
+              onReportCreated={handleReportCreated}
+              onSignOut={handleResidentSignOut}
+            />
+          ) : (
+            <PublicAuthGate
+              onAuthenticated={(session) => {
+                if (session?.user?.id) {
+                  setResidentSession(session);
+                }
+              }}
+            />
+          )}
+        </FirebaseErrorBoundary>
       </main>
     </div>
   );
-
-  if (googleMapsApiKey) {
-    return (
-      <APIProvider
-        apiKey={googleMapsApiKey}
-        libraries={['marker']}
-        language="en"
-        region="IN"
-      >
-        {content}
-      </APIProvider>
-    );
-  }
-
-  return content;
 }

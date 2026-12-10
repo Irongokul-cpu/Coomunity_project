@@ -62,7 +62,7 @@ const DEFAULT_FILTERS: ReportFilterCriteria = {
 };
 
 export function StaffDashboard({
-  reports,
+  reports = [],
   loading,
   error,
   staffToken,
@@ -71,36 +71,40 @@ export function StaffDashboard({
   onReportUpdated,
   onSignOut,
 }: StaffDashboardProps) {
+  const safeReports = useMemo(
+    () => (Array.isArray(reports) ? reports : []),
+    [reports]
+  );
   const [filters, setFilters] = useState<ReportFilterCriteria>(DEFAULT_FILTERS);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [layoutView, setLayoutView] = useState<'split' | 'list' | 'map'>('split');
   const [manageMembersOpen, setManageMembersOpen] = useState<boolean>(false);
 
-  const summary = useMemo(() => computeDashboardSummary(reports), [reports]);
+  const summary = useMemo(() => computeDashboardSummary(safeReports), [safeReports]);
 
   const availableStates = useMemo(() => {
-    const set = new Set(reports.map((r) => r.location.state).filter(Boolean));
+    const set = new Set(safeReports.map((r) => r.location.state).filter(Boolean));
     return Array.from(set).sort();
-  }, [reports]);
+  }, [safeReports]);
 
   const availableCities = useMemo(() => {
     const set = new Set(
-      reports
+      safeReports
         .filter((r) => !filters.state || filters.state === 'all' || r.location.state === filters.state)
         .map((r) => r.location.city)
         .filter(Boolean)
     );
     return Array.from(set).sort();
-  }, [reports, filters.state]);
+  }, [safeReports, filters.state]);
 
   const filteredReports = useMemo(() => {
-    const matched = filterReports(reports, filters);
+    const matched = filterReports(safeReports, filters);
     return sortReportsByPriorityAndDate(matched);
-  }, [reports, filters]);
+  }, [safeReports, filters]);
 
   const activeInspectorReport = useMemo(
-    () => reports.find((r) => r.id === selectedReportId) ?? null,
-    [reports, selectedReportId]
+    () => safeReports.find((r) => r.id === selectedReportId) ?? null,
+    [safeReports, selectedReportId]
   );
 
   const hasActiveFilters =

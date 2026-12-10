@@ -1,98 +1,93 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
 import { Smartphone } from 'lucide-react';
 import type { AuthSession } from '../shared/authSchema';
 import type { RoadReport } from '../shared/schema';
-import { fetchHealth, fetchStaffReports } from './api';
+import {
+  formatFirebaseErrorMessage,
+  signOutFirebaseSession,
+  subscribeStaffAuth,
+  subscribeToAllRoadReports,
+} from './api';
 import { StaffAuthGate } from './components/StaffAuthGate';
 import { StaffDashboard } from './components/StaffDashboard';
+import { FirebaseErrorBoundary } from '../shared-ui/FirebaseErrorBoundary';
 
 export default function WebDashboardApp() {
+  const [authReady, setAuthReady] = useState<boolean>(false);
   const [staffSession, setStaffSession] = useState<AuthSession | null>(null);
+  const [staffAuthError, setStaffAuthError] = useState<string>('');
   const [staffReports, setStaffReports] = useState<RoadReport[]>([]);
   const [staffLoading, setStaffLoading] = useState<boolean>(false);
   const [staffError, setStaffError] = useState<string>('');
-
-  const [staffSetupRequired, setStaffSetupRequired] = useState<boolean>(false);
-  const [staffPasscodeConfigured, setStaffPasscodeConfigured] = useState<boolean>(false);
-  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState<boolean>(false);
-
-  const googleMapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
+  const [listenerKey, setListenerKey] = useState<number>(0);
 
   useEffect(() => {
-    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    const unsubscribe = subscribeStaffAuth(
+      (session) => {
+        setStaffSession(session);
+        setAuthReady(true);
+        if (session) {
+          setStaffAuthError('');
+        } else {
+          setStaffReports([]);
+          setStaffLoading(false);
+        }
+      },
+      (err) => {
+        setStaffAuthError(
+          formatFirebaseErrorMessage(err, 'Unable to verify staff authorization.')
+        );
+      }
+    );
+    return unsubscribe;
   }, []);
 
-  const refreshHealth = useCallback(() => {
-    fetchHealth()
-      .then((h) => {
-        setStaffSetupRequired(h.staffSetupRequired);
-        setStaffPasscodeConfigured(h.staffPasscodeConfigured);
-      })
-      .catch(() => {
-        // Handled by auth / data fetch states
-      });
-  }, []);
+  const staffUid = staffSession?.user?.id ?? null;
 
   useEffect(() => {
-    refreshHealth();
-  }, [refreshHealth]);
+    if (!authReady || !staffUid) return;
 
-  const loadStaff = useCallback(async (token: string) => {
     setStaffLoading(true);
     setStaffError('');
-    try {
-      const data = await fetchStaffReports(token);
-      setStaffReports(data);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to load staff reports.';
-      if (msg.toLowerCase().includes('session') || msg.toLowerCase().includes('sign-in')) {
-        setStaffSession(null);
+
+    const unsubscribe = subscribeToAllRoadReports(
+      (reports) => {
+        setStaffReports(Array.isArray(reports) ? reports : []);
+        setStaffLoading(false);
+        setStaffError('');
+      },
+      (err) => {
+        setStaffLoading(false);
+        setStaffError(
+          formatFirebaseErrorMessage(
+            err,
+            'Unable to sync reports from server.'
+          )
+        );
       }
-      setStaffError(msg);
-    } finally {
-      setStaffLoading(false);
-    }
+    );
+
+    return unsubscribe;
+  }, [authReady, staffUid, listenerKey]);
+
+  const handleStaffReportUpdated = useCallback((updated: RoadReport) => {
+    if (!updated || !updated.id) return;
+    setStaffReports((prev) =>
+      (Array.isArray(prev) ? prev : []).map((r) =>
+        r.id === updated.id ? updated : r
+      )
+    );
   }, []);
 
-  useEffect(() => {
-    if (staffSession?.token) {
-      loadStaff(staffSession.token);
-    }
-  }, [staffSession?.token, loadStaff]);
-
-  const handleStaffReportUpdated = (updated: RoadReport) => {
-    setStaffReports((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-  };
-
-  const handleStaffSignOut = () => {
+  const handleStaffSignOut = async () => {
+    await signOutFirebaseSession().catch(() => undefined);
     setStaffSession(null);
     setStaffReports([]);
     setStaffError('');
-    refreshHealth();
   };
 
-  const content = (
+  return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {mapsQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
       {/* Top Bar Contract: Brand wordmark — Concise links — 1 Primary link */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
         <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-8 px-4 sm:px-6">
@@ -128,41 +123,35 @@ export default function WebDashboardApp() {
       </header>
 
       <main>
-        {staffSession ? (
-          <StaffDashboard
-            reports={staffReports}
-            loading={staffLoading}
-            error={staffError}
-            staffToken={staffSession.token}
-            staffUser={staffSession.user}
-            onRetryLoad={() => loadStaff(staffSession.token)}
-            onReportUpdated={handleStaffReportUpdated}
-            onSignOut={handleStaffSignOut}
-          />
-        ) : (
-          <StaffAuthGate
-            setupRequired={staffSetupRequired}
-            passcodeConfigured={staffPasscodeConfigured}
-            onAuthenticated={(session) => setStaffSession(session)}
-            onSetupComplete={() => setStaffSetupRequired(false)}
-          />
-        )}
+        <FirebaseErrorBoundary>
+          {!authReady ? (
+            <div className="mx-auto max-w-5xl px-4 py-12">
+              <div className="h-64 animate-pulse rounded-xl border border-slate-200 bg-white" />
+            </div>
+          ) : staffSession?.user ? (
+            <StaffDashboard
+              reports={Array.isArray(staffReports) ? staffReports : []}
+              loading={staffLoading}
+              error={staffError}
+              staffToken={staffSession.token}
+              staffUser={staffSession.user}
+              onRetryLoad={() => setListenerKey((k) => k + 1)}
+              onReportUpdated={handleStaffReportUpdated}
+              onSignOut={handleStaffSignOut}
+            />
+          ) : (
+            <StaffAuthGate
+              initialError={staffAuthError}
+              onAuthenticated={(session) => {
+                if (session?.user?.id) {
+                  setStaffAuthError('');
+                  setStaffSession(session);
+                }
+              }}
+            />
+          )}
+        </FirebaseErrorBoundary>
       </main>
     </div>
   );
-
-  if (googleMapsApiKey) {
-    return (
-      <APIProvider
-        apiKey={googleMapsApiKey}
-        libraries={['marker']}
-        language="en"
-        region="IN"
-      >
-        {content}
-      </APIProvider>
-    );
-  }
-
-  return content;
 }

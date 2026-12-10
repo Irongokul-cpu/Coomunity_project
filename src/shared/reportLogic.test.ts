@@ -6,6 +6,7 @@ import {
   filterReports,
   findDuplicateCandidates,
   haversineDistanceMeters,
+  sortReportsByPriorityAndDate,
   stripInternalStaffData,
   validateNewReportInput,
 } from './reportLogic';
@@ -194,3 +195,17 @@ test('stripInternalStaffData removes internal notes and private activity entries
   assert.equal(publicView.activityHistory.length, 1);
   assert.equal(publicView.activityHistory[0].isPublic, true);
 });
+
+test('reportLogic helpers tolerate undefined or non-array reports inputs', () => {
+  const unsafeInput = undefined as unknown as typeof sampleReports;
+  const summary = computeDashboardSummary(unsafeInput);
+  assert.equal(summary.total, 0);
+  assert.equal(summary.highAndCritical, 0);
+
+  const filtered = filterReports(unsafeInput, { search: '' });
+  assert.deepEqual(filtered, []);
+
+  const sorted = sortReportsByPriorityAndDate(unsafeInput);
+  assert.deepEqual(sorted, []);
+});
+

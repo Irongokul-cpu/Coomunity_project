@@ -161,10 +161,11 @@ export function evaluateLocationQuality(location: ReportLocation): LocationQuali
 export function filterReports<T extends Pick<
   RoadReport,
   'id' | 'issueType' | 'severity' | 'status' | 'location' | 'publicComments' | 'assignedTeam' | 'createdAt' | 'duplicateCandidateIds'
->>(reports: T[], criteria: ReportFilterCriteria, referenceNowMs = Date.now()): T[] {
+>>(reports: T[] = [], criteria: ReportFilterCriteria, referenceNowMs = Date.now()): T[] {
+  const safeReports = Array.isArray(reports) ? reports : [];
   const searchTerm = (criteria.search ?? '').trim().toLowerCase();
 
-  return reports.filter((report) => {
+  return safeReports.filter((report) => {
     if (criteria.status && criteria.status !== 'all' && report.status !== criteria.status) {
       return false;
     }
@@ -223,9 +224,10 @@ export function filterReports<T extends Pick<
 }
 
 export function sortReportsByPriorityAndDate<T extends Pick<RoadReport, 'severity' | 'status' | 'createdAt'>>(
-  reports: T[]
+  reports: T[] = []
 ): T[] {
-  return [...reports].sort((a, b) => {
+  const safeReports = Array.isArray(reports) ? reports : [];
+  return [...safeReports].sort((a, b) => {
     const aClosed = a.status === 'resolved' || a.status === 'closed' ? 1 : 0;
     const bClosed = b.status === 'resolved' || b.status === 'closed' ? 1 : 0;
     if (aClosed !== bClosed) return aClosed - bClosed;
@@ -237,7 +239,10 @@ export function sortReportsByPriorityAndDate<T extends Pick<RoadReport, 'severit
   });
 }
 
-export function computeDashboardSummary(reports: Array<Pick<RoadReport, 'severity' | 'status' | 'issueType' | 'location' | 'duplicateCandidateIds'>>): DashboardSummary {
+export function computeDashboardSummary(
+  reports: Array<Pick<RoadReport, 'severity' | 'status' | 'issueType' | 'location' | 'duplicateCandidateIds'>> = []
+): DashboardSummary {
+  const safeReports = Array.isArray(reports) ? reports : [];
   const bySeverity: Record<Severity, number> = { low: 0, moderate: 0, high: 0, critical: 0 };
   const byStatus: Record<ReportStatus, number> = {
     submitted: 0,
@@ -259,17 +264,22 @@ export function computeDashboardSummary(reports: Array<Pick<RoadReport, 'severit
   let needsAttentionLocation = 0;
   let duplicateFlagged = 0;
 
-  for (const r of reports) {
-    bySeverity[r.severity]++;
-    byStatus[r.status]++;
-    byIssueType[r.issueType]++;
-    const q = evaluateLocationQuality(r.location);
-    if (q.isMissing || q.isUncertain) needsAttentionLocation++;
-    if (r.duplicateCandidateIds.length > 0) duplicateFlagged++;
+  for (const r of safeReports) {
+    if (!r) continue;
+    if (r.severity && r.severity in bySeverity) bySeverity[r.severity]++;
+    if (r.status && r.status in byStatus) byStatus[r.status]++;
+    if (r.issueType && r.issueType in byIssueType) byIssueType[r.issueType]++;
+    if (r.location) {
+      const q = evaluateLocationQuality(r.location);
+      if (q.isMissing || q.isUncertain) needsAttentionLocation++;
+    }
+    if (Array.isArray(r.duplicateCandidateIds) && r.duplicateCandidateIds.length > 0) {
+      duplicateFlagged++;
+    }
   }
 
   return {
-    total: reports.length,
+    total: safeReports.length,
     newUnreviewed: byStatus.submitted,
     highAndCritical: bySeverity.high + bySeverity.critical,
     inProgress: byStatus.assigned + byStatus.in_progress,

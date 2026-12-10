@@ -2,7 +2,11 @@ import React, { useState } from 'react';
 import { ArrowRight, MapPin, Smartphone, UserPlus, LogIn } from 'lucide-react';
 import { INDIAN_CITIES } from '../../shared/indiaGeography';
 import type { AuthSession } from '../../shared/authSchema';
-import { loginResident, registerResident } from '../api';
+import {
+  loginResident,
+  registerResident,
+  signInCitizenWithGoogle,
+} from '../api';
 
 interface PublicAuthGateProps {
   onAuthenticated: (session: AuthSession) => void;
@@ -49,6 +53,23 @@ export function PublicAuthGate({
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    setError('');
+    setSubmitting(true);
+    try {
+      const session = await signInCitizenWithGoogle();
+      onAuthenticated(session);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to sign in with Google.'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 items-stretch">
@@ -70,18 +91,18 @@ export function PublicAuthGate({
               <div className="flex items-start gap-3">
                 <MapPin className="mt-0.5 h-4 w-4 text-blue-700 shrink-0" aria-hidden="true" />
                 <div>
-                  <p className="font-semibold text-slate-900">Your submissions stay linked to you</p>
+                  <p className="font-semibold text-slate-900">Verified account access across portals</p>
                   <p className="mt-0.5 text-slate-600">
-                    Sign in with your personal email or mobile number and password to view status updates on hazards you reported.
+                    Sign in with Google or your registered email to upload protected hazard photos and track repair status updates.
                   </p>
                 </div>
               </div>
               <div className="flex items-start gap-3">
                 <LogIn className="mt-0.5 h-4 w-4 text-blue-700 shrink-0" aria-hidden="true" />
                 <div>
-                  <p className="font-semibold text-slate-900">Separate from department staff credentials</p>
+                  <p className="font-semibold text-slate-900">Separate from government official access</p>
                   <p className="mt-0.5 text-slate-600">
-                    Resident logins only access public reporting and nearby hazards. Road safety staff use separate department credentials.
+                    Citizen accounts can only view and track their own submissions. Authorized government officials manage triage in the Department Dashboard.
                   </p>
                 </div>
               </div>
@@ -101,6 +122,22 @@ export function PublicAuthGate({
 
         {/* Right Auth Form */}
         <section className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 lg:col-span-6">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={handleGoogleSignIn}
+            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+          >
+            <LogIn className="h-4 w-4" aria-hidden="true" />
+            <span>{submitting ? 'Connecting to Firebase...' : 'Continue with Google'}</span>
+          </button>
+
+          <div className="my-4 flex items-center gap-3 text-xs text-slate-400">
+            <div className="h-px flex-1 bg-slate-200" />
+            <span>or use email &amp; password</span>
+            <div className="h-px flex-1 bg-slate-200" />
+          </div>
+
           <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
             <button
               type="button"
@@ -132,7 +169,7 @@ export function PublicAuthGate({
             </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+          <form onSubmit={handleSubmit} className="mt-4 space-y-4">
             {mode === 'register' && (
               <div>
                 <label
@@ -159,16 +196,16 @@ export function PublicAuthGate({
                 htmlFor="resident-identifier"
                 className="block text-xs font-semibold text-slate-700"
               >
-                Email address or mobile number
+                Email address
               </label>
               <input
                 id="resident-identifier"
-                type="text"
+                type="email"
                 required
                 autoComplete="username"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="e.g. aarav@example.in or 9876543210"
+                placeholder="e.g. aarav@example.in"
                 className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
               />
             </div>
@@ -229,7 +266,7 @@ export function PublicAuthGate({
             <button
               type="submit"
               disabled={submitting}
-              className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+              className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
             >
               {mode === 'register' ? (
                 <>
@@ -239,7 +276,7 @@ export function PublicAuthGate({
               ) : (
                 <>
                   <LogIn className="h-4 w-4" aria-hidden="true" />
-                  <span>{submitting ? 'Signing in...' : 'Sign in to Public App'}</span>
+                  <span>{submitting ? 'Signing in...' : 'Sign in with Email'}</span>
                 </>
               )}
             </button>

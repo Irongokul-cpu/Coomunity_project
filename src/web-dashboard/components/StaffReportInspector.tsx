@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,6 +16,8 @@ import {
   LOCATION_SOURCE_LABELS,
   REPORT_STATUS_LABELS,
   ReportStatusValues,
+  type ActivityEntry,
+  type InternalNote,
   type ReportStatus,
   type RoadReport,
 } from '../../shared/schema';
@@ -24,7 +26,11 @@ import {
   evaluateLocationQuality,
   formatLocalDateTime,
 } from '../../shared/reportLogic';
-import { updateStaffReport } from '../api';
+import {
+  fetchReportDetailsForStaff,
+  formatFirebaseErrorMessage,
+  updateRoadReportAsStaff,
+} from '../api';
 import { SeverityBadge, StatusBadge } from '../../shared-ui/CivicBadges';
 import { ReportPhoto } from '../../shared-ui/ReportPhoto';
 import { IndiaInteractiveMap } from '../../shared-ui/IndiaInteractiveMap';
@@ -42,7 +48,6 @@ interface StaffReportInspectorProps {
 export function StaffReportInspector({
   report,
   allReports,
-  staffToken,
   staffUser,
   onClose,
   onUpdated,
@@ -52,8 +57,41 @@ export function StaffReportInspector({
   const [assignedTeam, setAssignedTeam] = useState<string>(report.assignedTeam ?? '');
   const [staffName, setStaffName] = useState<string>(staffUser.displayName);
   const [internalNote, setInternalNote] = useState<string>('');
+  const [internalNotes, setInternalNotes] = useState<InternalNote[]>(report.internalNotes);
+  const [activityHistory, setActivityHistory] = useState<ActivityEntry[]>(report.activityHistory);
+  const [loadingSubcollections, setLoadingSubcollections] = useState<boolean>(true);
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+
+  useEffect(() => {
+    setStatus(report.status);
+    setAssignedTeam(report.assignedTeam ?? '');
+  }, [report.status, report.assignedTeam]);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingSubcollections(true);
+    fetchReportDetailsForStaff(report.id)
+      .then((details) => {
+        if (!active) return;
+        setInternalNotes(details.internalNotes);
+        if (details.activityHistory.length > 0) {
+          setActivityHistory(details.activityHistory);
+        } else {
+          setActivityHistory(report.activityHistory);
+        }
+      })
+      .catch(() => {
+        // Keep base report timeline if subcollections are empty
+      })
+      .finally(() => {
+        if (active) setLoadingSubcollections(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [report.id]);
 
   const locationQuality = evaluateLocationQuality(report.location);
   const hasCoords =
@@ -64,23 +102,28 @@ export function StaffReportInspector({
     setSaving(true);
     setSaveFeedback(null);
     try {
-      const updated = await updateStaffReport(
-        report.id,
+      const updated = await updateRoadReportAsStaff(
+        {
+          ...report,
+          internalNotes,
+          activityHistory,
+        },
         {
           status,
           assignedTeam: assignedTeam.trim() || null,
           staffName: staffName.trim() || staffUser.displayName,
           newInternalNote: internalNote.trim() ? internalNote.trim() : undefined,
-        },
-        staffToken
+        }
       );
       setInternalNote('');
+      setInternalNotes(updated.internalNotes);
+      setActivityHistory(updated.activityHistory);
       onUpdated(updated);
-      setSaveFeedback({ type: 'ok', msg: 'Report updated and logged in activity history.' });
+      setSaveFeedback({ type: 'ok', msg: 'Report updated in MongoDB and logged in activity history.' });
     } catch (err) {
       setSaveFeedback({
         type: 'err',
-        msg: err instanceof Error ? err.message : 'Unable to save staff update.',
+        msg: formatFirebaseErrorMessage(err, 'Unable to save staff update.'),
       });
     } finally {
       setSaving(false);
@@ -238,7 +281,7 @@ export function StaffReportInspector({
             {report.publicComments || 'No public comments submitted.'}
           </p>
           <p className="mt-1.5 text-[11px] text-slate-500">
-            Reporter: {report.reporterLabel} ({report.reporterId})
+            Citizen ID: <span className="font-mono">{report.reporterId}</span>
           </p>
         </div>
 
@@ -345,13 +388,15 @@ export function StaffReportInspector({
         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
           <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
             <Lock className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-            <span>Internal staff notes ({report.internalNotes.length})</span>
+            <span>Internal staff notes ({internalNotes.length})</span>
           </p>
-          {report.internalNotes.length === 0 ? (
+          {loadingSubcollections ? (
+            <p className="mt-1.5 text-xs text-slate-500">Loading department notes...</p>
+          ) : internalNotes.length === 0 ? (
             <p className="mt-1.5 text-xs text-slate-500">No internal notes recorded yet.</p>
           ) : (
             <ul className="mt-2 space-y-2">
-              {report.internalNotes.map((note) => (
+              {internalNotes.map((note) => (
                 <li key={note.id} className="rounded border border-slate-200 bg-white p-2.5 text-xs">
                   <p className="text-slate-800 leading-relaxed">{note.content}</p>
                   <p className="mt-1 text-[11px] text-slate-500">
@@ -370,7 +415,7 @@ export function StaffReportInspector({
             <span>Activity history</span>
           </p>
           <ol className="mt-2.5 space-y-2.5 border-l border-slate-200 pl-3.5">
-            {report.activityHistory.map((entry) => (
+            {activityHistory.map((entry) => (
               <li key={entry.id} className="relative text-xs">
                 <span
                   className={`absolute -left-[18px] top-1.5 h-2 w-2 rounded-full ${

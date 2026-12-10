@@ -1,26 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Request, type Response, type NextFunction } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
+import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import { AuthStore, verifyAuthToken } from './server/auth';
-import { ReportStore } from './server/store';
-import {
-  CreateStaffMemberSchema,
-  PublicLoginSchema,
-  PublicRegisterSchema,
-  StaffLoginSchema,
-  StaffSetupSchema,
-  UpdateStaffMemberSchema,
-  type AuthenticatedUser,
-  type PortalRole,
-} from './src/shared/authSchema';
-import {
-  haversineDistanceMeters,
-  stripInternalStaffData,
-  validateNewReportInput,
-} from './src/shared/reportLogic';
+import { z } from 'zod';
+import type { AuthenticatedUser } from './src/shared/authSchema';
+import { UpdateStaffMemberSchema } from './src/shared/authSchema';
+import { validateNewReportInput } from './src/shared/reportLogic';
 import { UpdateStaffReportSchema } from './src/shared/schema';
+import {
+  extractBearerTokenFromHeader,
+  getFirebaseAdminStatus,
+  verifyFirebaseIdTokenAdmin,
+  type VerifiedFirebaseCaller,
+} from './server/firebaseAdmin';
+import {
+  MAX_PHOTO_BYTES,
+  parseAndValidateImageDataUrl,
+  validateImageUploadBuffer,
+} from './server/imageValidation';
+import { classifyApiError } from './server/errorHandler';
+import { checkMongoHealth, isMongoConfigured } from './server/mongoDb';
+import {
+  HttpStatusError,
+  MongoAppStore,
+  getBootstrappedAdminEmail,
+} from './server/mongoStore';
 
 dotenv.config();
 
@@ -28,63 +34,111 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 interface AuthenticatedRequest extends Request {
-  authUser?: AuthenticatedUser;
+  firebaseCaller?: VerifiedFirebaseCaller;
+  staffUser?: AuthenticatedUser;
 }
 
-function isAllowedPhotoUrl(photoUrl: string): boolean {
-  return (
-    photoUrl.startsWith('/api/uploads/') ||
-    photoUrl.startsWith('/src/assets/images/')
-  );
+const AddStaffEmailBodySchema = z.object({
+  displayName: z
+    .string()
+    .trim()
+    .min(2, 'Enter officer full name (at least 2 characters).')
+    .max(80),
+  identifier: z
+    .string()
+    .trim()
+    .min(4, 'Enter the authorized department email address.')
+    .max(120),
+  departmentUnit: z
+    .string()
+    .trim()
+    .min(2, 'Select a department division.')
+    .max(120),
+  isAdmin: z.boolean().optional().default(false),
+});
+
+const CitizenSessionBodySchema = z
+  .object({
+    displayName: z.string().trim().max(80).optional(),
+    city: z.string().trim().max(80).optional(),
+  })
+  .optional();
+
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_PHOTO_BYTES,
+    files: 1,
+  },
+});
+
+function handleApiError(res: Response, err: unknown, fallbackMessage: string): void {
+  const classified = classifyApiError(err, fallbackMessage);
+  if (classified.isDatabaseError) {
+    console.error('MongoDB error:', classified.logSummary);
+  } else if (classified.status >= 500) {
+    console.error('API error:', classified.logSummary);
+  }
+  res.status(classified.status).json({ error: classified.message });
 }
 
-function extractBearerToken(req: Request): string | null {
-  const header = req.header('Authorization') || '';
-  if (!header.startsWith('Bearer ')) return null;
-  const token = header.slice('Bearer '.length).trim();
-  return token || null;
+async function requireVerifiedFirebaseUser(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerTokenFromHeader(req.header('Authorization'));
+  if (!token) {
+    res.status(401).json({ error: 'Firebase Authentication required.' });
+    return;
+  }
+
+  const caller = await verifyFirebaseIdTokenAdmin(token);
+  if (!caller) {
+    res.status(401).json({
+      error: 'Your Firebase session is invalid or expired. Please sign in again.',
+    });
+    return;
+  }
+
+  if (!caller.emailVerified) {
+    res.status(403).json({
+      error:
+        'Please verify your email address before accessing reports or uploading photos.',
+    });
+    return;
+  }
+
+  req.firebaseCaller = caller;
+  next();
 }
 
-function requireRole(expectedRole: PortalRole, authStore: AuthStore) {
-  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-    const token = extractBearerToken(req);
-    if (!token) {
-      res.status(401).json({
-        error:
-          expectedRole === 'staff'
-            ? 'Department staff sign-in required.'
-            : 'Public resident sign-in required.',
-      });
-      return;
-    }
+function createRequireStaff(store: MongoAppStore) {
+  return async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    try {
+      const caller = req.firebaseCaller;
+      if (!caller) {
+        res.status(401).json({ error: 'Department staff authentication required.' });
+        return;
+      }
 
-    const user = verifyAuthToken(token);
-    if (!user) {
-      res.status(401).json({
-        error: 'Your session has expired. Please sign in again.',
-      });
-      return;
-    }
+      const staffUser = await store.authorizeStaffCaller(caller);
+      if (!staffUser) {
+        res.status(403).json({
+          error: `Access denied for ${caller.email || 'this account'}. Only authorized government officials added in "Manage staff access" (or ${getBootstrappedAdminEmail()}) can access the Department Dashboard.`,
+        });
+        return;
+      }
 
-    if (user.role !== expectedRole) {
-      res.status(403).json({
-        error:
-          expectedRole === 'staff'
-            ? 'Department staff credentials are required for this dashboard.'
-            : 'Resident portal credentials are required for this action.',
-      });
-      return;
+      req.staffUser = staffUser;
+      next();
+    } catch (err) {
+      handleApiError(res, err, 'Unable to verify staff authorization.');
     }
-
-    if (expectedRole === 'staff' && !authStore.isStaffAuthorized(user)) {
-      res.status(403).json({
-        error: 'Your department staff access is no longer active or authorized.',
-      });
-      return;
-    }
-
-    req.authUser = user;
-    next();
   };
 }
 
@@ -93,7 +147,7 @@ function requireStaffAdmin(
   res: Response,
   next: NextFunction
 ): void {
-  if (!req.authUser || req.authUser.role !== 'staff' || !req.authUser.isAdmin) {
+  if (!req.staffUser || !req.staffUser.isAdmin) {
     res.status(403).json({
       error: 'Department administrator privileges are required to manage staff access.',
     });
@@ -102,303 +156,396 @@ function requireStaffAdmin(
   next();
 }
 
-function requireAnyAuthenticatedUser(
-  req: AuthenticatedRequest,
+function parseSinglePhotoUpload(
+  req: Request,
   res: Response,
   next: NextFunction
 ): void {
-  const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Authentication required.' });
+  const contentType = (req.header('content-type') || '').toLowerCase();
+  if (contentType.includes('multipart/form-data')) {
+    const handler = uploadMiddleware.fields([
+      { name: 'photo', maxCount: 1 },
+      { name: 'file', maxCount: 1 },
+    ]);
+    handler(req, res, (err) => {
+      if (err) {
+        handleApiError(res, err, 'Photo upload failed.');
+        return;
+      }
+      next();
+    });
     return;
   }
-  const user = verifyAuthToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
-    return;
-  }
-  req.authUser = user;
   next();
 }
 
 async function startServer() {
   const app = express();
-  const store = new ReportStore();
-  const authStore = new AuthStore();
+  const store = new MongoAppStore();
+  const requireStaff = createRequireStaff(store);
 
-  const requireResident = requireRole('resident', authStore);
-  const requireStaff = requireRole('staff', authStore);
+  app.use(express.json({ limit: '10mb' }));
 
-  app.use(express.json({ limit: '8mb' }));
-
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    const mongo = await checkMongoHealth();
     res.json({
       ok: true,
-      storageMode: 'local_file_demo',
-      staffSetupRequired: authStore.isStaffSetupRequired(),
-      staffPasscodeConfigured: authStore.isEnvStaffPasscodeConfigured(),
-      mapProvider: process.env.VITE_MAP_PROVIDER || 'vector',
+      storageMode: 'mongodb',
+      mongoConfigured: isMongoConfigured(),
+      mongoConnected: mongo.ok,
+      ...(mongo.error ? { mongoError: mongo.error } : {}),
+      firebaseAdmin: getFirebaseAdminStatus(),
+      mapProvider: process.env.VITE_MAP_PROVIDER || 'openfreemap',
     });
   });
 
-  // Public Resident Authentication
-  app.post('/api/auth/public/register', (req, res) => {
-    const parsed = PublicRegisterSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Please check your registration details.',
-      });
-      return;
+  // Sync verified Firebase citizen profile into MongoDB
+  app.post(
+    '/api/auth/citizen/session',
+    requireVerifiedFirebaseUser,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const parsed = CitizenSessionBodySchema.safeParse(req.body);
+        const user = await store.upsertCitizenProfile(
+          req.firebaseCaller!,
+          parsed.success ? parsed.data : undefined
+        );
+        res.json({ user });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to initialize resident profile.');
+      }
     }
+  );
 
-    const result = authStore.registerResident(parsed.data);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
+  // Verify invite-only staff/admin authorization in MongoDB
+  app.post(
+    '/api/auth/staff/session',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    (req: AuthenticatedRequest, res) => {
+      res.json({ user: req.staffUser! });
     }
+  );
 
-    res.status(201).json({
-      token: result.token,
-      user: result.user,
-    });
-  });
-
-  app.post('/api/auth/public/login', (req, res) => {
-    const parsed = PublicLoginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Enter your resident email/phone and password.',
-      });
-      return;
-    }
-
-    const result = authStore.loginResident(parsed.data);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-
-    res.json({
-      token: result.token,
-      user: result.user,
-    });
-  });
-
-  // Department Staff Authentication (strictly separate from Public Resident accounts)
-  app.post('/api/auth/staff/setup', (req, res) => {
-    const parsed = StaffSetupSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Please check all department administrator fields.',
-      });
-      return;
-    }
-
-    const result = authStore.setupFirstStaffAdmin(parsed.data);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-
-    res.status(201).json({
-      token: result.token,
-      user: result.user,
-    });
-  });
-
-  app.post('/api/auth/staff/login', (req, res) => {
-    const parsed = StaffLoginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Enter your department ID and staff password.',
-      });
-      return;
-    }
-
-    const result = authStore.loginStaff(parsed.data);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-
-    res.json({
-      token: result.token,
-      user: result.user,
-    });
-  });
-
-  // Upload photo (authenticated users only)
-  app.post('/api/uploads', requireAnyAuthenticatedUser, (req, res) => {
+  // Protected Photo Upload to MongoDB GridFS (supports multipart/form-data or JSON dataUrl)
+  const handlePhotoUpload = async (
+    req: AuthenticatedRequest,
+    res: Response
+  ): Promise<void> => {
     try {
-      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
-      if (!dataUrl) {
-        res.status(400).json({ error: 'Missing image data payload.' });
+      const caller = req.firebaseCaller!;
+      const filesMap = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
+      const uploadedFile = filesMap.photo?.[0] ?? filesMap.file?.[0];
+
+      const validated = uploadedFile
+        ? validateImageUploadBuffer(uploadedFile.buffer, uploadedFile.mimetype)
+        : typeof req.body?.dataUrl === 'string' && req.body.dataUrl.trim()
+          ? parseAndValidateImageDataUrl(req.body.dataUrl)
+          : null;
+
+      if (!validated) {
+        res.status(400).json({
+          error: 'Missing photo file. Upload a JPEG, PNG, or WebP photograph.',
+        });
         return;
       }
-      const saved = store.saveUploadedImage(dataUrl);
+
+      const saved = await store.savePhotoToGridFS(caller.uid, validated);
       res.status(201).json(saved);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Photo upload failed.';
-      res.status(400).json({ error: message });
+      if (
+        err instanceof Error &&
+        !err.message.toLowerCase().includes('mongodb') &&
+        !(err instanceof HttpStatusError)
+      ) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      handleApiError(res, err, 'Unable to upload road-damage photograph.');
     }
-  });
+  };
 
-  // Serve uploaded photos safely
-  app.get('/api/uploads/:filename', (req, res) => {
-    const resolved = store.resolveUploadFile(req.params.filename);
-    if (!resolved) {
-      res.status(404).json({ error: 'Uploaded image not found.' });
-      return;
-    }
-    res.setHeader('Content-Type', resolved.contentType);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.sendFile(resolved.filePath);
-  });
+  app.post(
+    '/api/photos',
+    requireVerifiedFirebaseUser,
+    parseSinglePhotoUpload,
+    handlePhotoUpload
+  );
+  app.post(
+    '/api/uploads',
+    requireVerifiedFirebaseUser,
+    parseSinglePhotoUpload,
+    handlePhotoUpload
+  );
 
-  // Public Mobile App API: requires authenticated resident token and strips internalNotes
-  app.get('/api/public/reports', requireResident, (req: AuthenticatedRequest, res) => {
-    const reporterId = typeof req.query.reporterId === 'string' ? req.query.reporterId.trim() : '';
-    const lat = req.query.lat ? Number(req.query.lat) : null;
-    const lng = req.query.lng ? Number(req.query.lng) : null;
-    const radiusKm = req.query.radiusKm ? Number(req.query.radiusKm) : 25;
+  // Protected Photo Retrieval from MongoDB GridFS (authorized owner or active staff only)
+  const handlePhotoGet = async (
+    req: AuthenticatedRequest,
+    res: Response
+  ): Promise<void> => {
+    try {
+      const caller = req.firebaseCaller!;
+      const staffUser = await store
+        .authorizeStaffCaller(caller)
+        .catch(() => null);
+      const { contentType, length, stream } =
+        await store.getAuthorizedPhotoStream(
+          req.params.id,
+          caller.uid,
+          Boolean(staffUser)
+        );
 
-    let reports = store.getAllReports();
+      res.setHeader('Content-Type', contentType);
+      if (length > 0) {
+        res.setHeader('Content-Length', String(length));
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Content-Security-Policy', "default-src 'none'");
 
-    if (reporterId) {
-      const targetId = reporterId === 'me' && req.authUser ? req.authUser.id : reporterId;
-      reports = reports.filter((r) => r.reporterId === targetId);
-    } else if (lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng)) {
-      const maxMeters = (Number.isFinite(radiusKm) ? radiusKm : 25) * 1000;
-      reports = reports.filter((r) => {
-        if (r.location.latitude === null || r.location.longitude === null) return false;
-        return haversineDistanceMeters(lat, lng, r.location.latitude, r.location.longitude) <= maxMeters;
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).json({ error: 'Photograph unavailable.' });
+        } else {
+          res.end();
+        }
       });
+      stream.pipe(res);
+    } catch (err) {
+      handleApiError(res, err, 'Unable to retrieve road-damage photograph.');
     }
+  };
 
-    res.json({
-      reports: reports.map(stripInternalStaffData),
-    });
-  });
+  app.get('/api/photos/:id', requireVerifiedFirebaseUser, handlePhotoGet);
+  app.get('/api/uploads/:id', requireVerifiedFirebaseUser, handlePhotoGet);
 
-  app.get('/api/public/reports/:id', requireResident, (req, res) => {
-    const report = store.getReportById(req.params.id);
-    if (!report) {
-      res.status(404).json({ error: 'Report not found.' });
-      return;
+  // Clean up unsubmitted GridFS photo when replaced/removed by uploader
+  app.delete(
+    '/api/photos/:id',
+    requireVerifiedFirebaseUser,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        await store.deletePendingPhoto(req.params.id, req.firebaseCaller!.uid);
+        res.json({ ok: true });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to remove pending photograph.');
+      }
     }
-    res.json({ report: stripInternalStaffData(report) });
-  });
+  );
 
-  app.post('/api/public/reports', requireResident, (req: AuthenticatedRequest, res) => {
-    const authUser = req.authUser!;
-    // Enforce authenticated resident identity on the server
-    const validation = validateNewReportInput({
-      ...req.body,
-      reporterId: authUser.id,
-      reporterLabel: authUser.displayName,
-    });
-    if (!validation.success) {
-      res.status(400).json({
-        error: 'Validation failed. Please check highlighted fields.',
-        fields: validation.errors,
-      });
-      return;
+  // Public Citizen Reports API (strictly scoped to caller's Firebase UID; strips internalNotes)
+  app.get(
+    '/api/public/reports',
+    requireVerifiedFirebaseUser,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const reports = await store.listCitizenReports(req.firebaseCaller!.uid);
+        res.json({ reports });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to load your road reports.');
+      }
     }
+  );
 
-    if (!isAllowedPhotoUrl(validation.data.photoUrl)) {
-      res.status(400).json({
-        error: 'Invalid photo reference. Please re-upload your photo.',
-      });
-      return;
+  app.get(
+    '/api/public/reports/:id/activity',
+    requireVerifiedFirebaseUser,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const caller = req.firebaseCaller!;
+        const staffUser = await store
+          .authorizeStaffCaller(caller)
+          .catch(() => null);
+        const activity = await store.getPublicReportActivity(
+          req.params.id,
+          caller.uid,
+          Boolean(staffUser)
+        );
+        res.json({ activity });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to load report timeline.');
+      }
     }
+  );
 
-    const { report, duplicateMatches } = store.createReport(validation.data);
-    res.status(201).json({
-      report: stripInternalStaffData(report),
-      duplicateCount: duplicateMatches.length,
-    });
-  });
+  app.post(
+    '/api/public/reports',
+    requireVerifiedFirebaseUser,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const caller = req.firebaseCaller!;
+        // Server enforces Firebase UID ownership; never trust client reporterId
+        const validation = validateNewReportInput({
+          ...req.body,
+          reporterId: caller.uid,
+          reporterLabel:
+            typeof req.body?.reporterLabel === 'string' &&
+            req.body.reporterLabel.trim()
+              ? req.body.reporterLabel.trim()
+              : caller.displayName,
+        });
+        if (!validation.success) {
+          res.status(400).json({
+            error: 'Validation failed. Please check highlighted fields.',
+            fields: validation.errors,
+          });
+          return;
+        }
 
-  // Staff Dashboard API: requires authenticated, active department staff token
-  app.get('/api/staff/reports', requireStaff, (_req, res) => {
-    res.json({
-      reports: store.getAllReports(),
-    });
-  });
-
-  app.patch('/api/staff/reports/:id', requireStaff, (req: AuthenticatedRequest, res) => {
-    const authUser = req.authUser!;
-    const parsed = UpdateStaffReportSchema.safeParse({
-      ...req.body,
-      staffName: req.body?.staffName?.trim() || authUser.displayName,
-    });
-    if (!parsed.success) {
-      res.status(400).json({
-        error: 'Invalid staff update payload.',
-        details: parsed.error.issues.map((i) => i.message),
-      });
-      return;
+        const result = await store.createCitizenReport(caller, validation.data);
+        res.status(201).json(result);
+      } catch (err) {
+        handleApiError(res, err, 'Unable to submit road report.');
+      }
     }
+  );
 
-    const updated = store.updateStaffReport(req.params.id, parsed.data);
-    if (!updated) {
-      res.status(404).json({ error: 'Report not found.' });
-      return;
+  // Staff Dashboard API (active authorized staff/admin only)
+  app.get(
+    '/api/staff/reports',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    async (_req, res) => {
+      try {
+        const reports = await store.listAllStaffReports();
+        res.json({ reports });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to load department report queue.');
+      }
     }
-    res.json({ report: updated });
-  });
+  );
 
-  // Admin-only Department Member Roster Management
-  app.get('/api/staff/members', requireStaff, requireStaffAdmin, (_req, res) => {
-    res.json({
-      members: authStore.listStaffMembers(),
-    });
-  });
-
-  app.post('/api/staff/members', requireStaff, requireStaffAdmin, (req, res) => {
-    const parsed = CreateStaffMemberSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Please check member details.',
-      });
-      return;
+  app.get(
+    '/api/staff/reports/:id',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    async (req, res) => {
+      try {
+        const details = await store.getStaffReportDetails(req.params.id);
+        res.json(details);
+      } catch (err) {
+        handleApiError(res, err, 'Unable to load report inspection details.');
+      }
     }
+  );
 
-    const result = authStore.createStaffMember(parsed.data);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
+  app.patch(
+    '/api/staff/reports/:id',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const staffUser = req.staffUser!;
+        const parsed = UpdateStaffReportSchema.safeParse({
+          ...req.body,
+          staffName: req.body?.staffName?.trim() || staffUser.displayName,
+        });
+        if (!parsed.success) {
+          res.status(400).json({
+            error:
+              parsed.error.issues[0]?.message || 'Invalid staff update payload.',
+          });
+          return;
+        }
+
+        const updated = await store.updateReportAsStaff(
+          req.params.id,
+          staffUser,
+          parsed.data
+        );
+        res.json({ report: updated });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to save staff update.');
+      }
     }
+  );
 
-    res.status(201).json({ member: result.member });
-  });
-
-  app.patch('/api/staff/members/:id', requireStaff, requireStaffAdmin, (req: AuthenticatedRequest, res) => {
-    const parsed = UpdateStaffMemberSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid member update request.' });
-      return;
+  // Admin-only Invite-Only Staff Roster Management
+  app.get(
+    '/api/staff/members',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    requireStaffAdmin,
+    async (_req, res) => {
+      try {
+        const members = await store.listAuthorizedStaff();
+        res.json({ members });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to load authorized staff members.');
+      }
     }
+  );
 
-    const result = authStore.updateStaffMember(
-      req.params.id,
-      parsed.data,
-      req.authUser!.id
-    );
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
+  app.post(
+    '/api/staff/members',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    requireStaffAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const parsed = AddStaffEmailBodySchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error:
+              parsed.error.issues[0]?.message || 'Please check member details.',
+          });
+          return;
+        }
+        const member = await store.addAuthorizedStaffEmail(
+          req.staffUser!,
+          parsed.data
+        );
+        res.status(201).json({ member });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to authorize department email.');
+      }
     }
-    res.json({ member: result.member });
-  });
+  );
 
-  app.delete('/api/staff/members/:id', requireStaff, requireStaffAdmin, (req: AuthenticatedRequest, res) => {
-    const result = authStore.deleteStaffMember(req.params.id, req.authUser!.id);
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
+  app.patch(
+    '/api/staff/members/:email',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    requireStaffAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const parsed = UpdateStaffMemberSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Invalid member update request.' });
+          return;
+        }
+        const member = await store.updateAuthorizedStaffStatus(
+          req.staffUser!,
+          decodeURIComponent(req.params.email),
+          parsed.data
+        );
+        res.json({ member });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to update staff member access.');
+      }
     }
-    res.json({ ok: true });
+  );
+
+  app.delete(
+    '/api/staff/members/:email',
+    requireVerifiedFirebaseUser,
+    requireStaff,
+    requireStaffAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        await store.removeAuthorizedStaffMember(
+          req.staffUser!,
+          decodeURIComponent(req.params.email)
+        );
+        res.json({ ok: true });
+      } catch (err) {
+        handleApiError(res, err, 'Unable to remove staff member.');
+      }
+    }
+  );
+
+  app.use('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   const resolveHtmlEntry = (
@@ -478,6 +625,21 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SadakSetu server listening on http://localhost:${PORT}`);
+    if (isMongoConfigured()) {
+      void checkMongoHealth().then((status) => {
+        if (status.ok) {
+          console.log('MongoDB connection verified.');
+        } else if (status.error) {
+          console.error(
+            `MongoDB connection check failed (${status.error.name}): ${status.error.message}`
+          );
+        }
+      });
+    } else {
+      console.warn(
+        'MONGODB_URI is not set; database-backed endpoints will return 503 until configured.'
+      );
+    }
   });
 }
 

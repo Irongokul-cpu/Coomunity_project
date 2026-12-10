@@ -55,21 +55,16 @@ export function PublicMobileApp({
   const [nearbyCity, setNearbyCity] = useState<string>('Bengaluru');
   const [nearbyGps, setNearbyGps] = useState<{ lat: number; lng: number } | null>(null);
   const [nearbyMessage, setNearbyMessage] = useState<string>('');
-  const [showSampleMyReports, setShowSampleMyReports] = useState<boolean>(true);
 
-  const myOwnReports = useMemo(
-    () => reports.filter((r) => r.reporterId === reporterId),
-    [reports, reporterId]
+  const safeReports = useMemo(
+    () => (Array.isArray(reports) ? reports : []),
+    [reports]
   );
 
-  const displayedMyReports = useMemo(() => {
-    if (showSampleMyReports) {
-      return reports.filter(
-        (r) => r.reporterId === reporterId || r.reporterId === 'demo-resident-01'
-      );
-    }
-    return myOwnReports;
-  }, [reports, reporterId, myOwnReports, showSampleMyReports]);
+  const displayedMyReports = useMemo(
+    () => safeReports.filter((r) => r.reporterId === reporterId),
+    [safeReports, reporterId]
+  );
 
   const nearbyCenter = useMemo(() => {
     if (nearbyGps) return nearbyGps;
@@ -78,7 +73,7 @@ export function PublicMobileApp({
   }, [nearbyGps, nearbyCity]);
 
   const nearbyReports = useMemo(() => {
-    return reports
+    return safeReports
       .filter((r) => r.location.latitude !== null && r.location.longitude !== null)
       .map((r) => ({
         report: r,
@@ -92,11 +87,11 @@ export function PublicMobileApp({
       }))
       .filter((item) => item.distanceKm <= 45)
       .sort((a, b) => a.distanceKm - b.distanceKm);
-  }, [reports, nearbyCenter]);
+  }, [safeReports, nearbyCenter]);
 
   const activeDetailReport = useMemo(
-    () => reports.find((r) => r.id === selectedReportId) ?? null,
-    [reports, selectedReportId]
+    () => safeReports.find((r) => r.id === selectedReportId) ?? null,
+    [safeReports, selectedReportId]
   );
 
   const handleFindNearbyGps = () => {
@@ -312,15 +307,6 @@ export function PublicMobileApp({
                 </p>
               </div>
               <div className="flex items-center gap-3">
-                <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 text-xs text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={showSampleMyReports}
-                    onChange={(e) => setShowSampleMyReports(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300"
-                  />
-                  <span>Include demo resident samples</span>
-                </label>
                 <button
                   type="button"
                   onClick={() => setActiveTab('report')}

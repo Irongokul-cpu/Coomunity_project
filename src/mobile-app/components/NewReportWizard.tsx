@@ -30,7 +30,12 @@ import {
   type ReportLocation,
   type Severity,
 } from '../../shared/schema';
-import { createPublicReport, uploadReportPhoto } from '../api';
+import {
+  createPublicReport,
+  deletePendingUploadedPhoto,
+  formatFirebaseErrorMessage,
+  uploadRoadDamagePhotoFile,
+} from '../api';
 import { IndiaInteractiveMap } from '../../shared-ui/IndiaInteractiveMap';
 import { SeverityBadge } from '../../shared-ui/CivicBadges';
 import { ReportPhoto } from '../../shared-ui/ReportPhoto';
@@ -123,22 +128,49 @@ export function NewReportWizard({
       return;
     }
 
+    const previousPhotoUrl = photoUrl;
     setUploadingPhoto(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Could not read image file.'));
-        reader.readAsDataURL(file);
-      });
-
-      const uploaded = await uploadReportPhoto(dataUrl, authToken);
-      setPhotoUrl(uploaded.photoUrl);
+      const uploadedUrl = await uploadRoadDamagePhotoFile(file);
+      if (previousPhotoUrl && previousPhotoUrl !== uploadedUrl) {
+        void deletePendingUploadedPhoto(previousPhotoUrl);
+      }
+      setPhotoUrl(uploadedUrl);
       setPhotoSourceMode(mode);
       setGalleryLocationConfirmed(mode === 'camera');
     } catch (err) {
       setPhotoError(
-        err instanceof Error ? err.message : 'Upload failed. Please try again.'
+        formatFirebaseErrorMessage(err, 'Upload failed. Please try again.')
+      );
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
+  const handleSamplePhotoSelected = async (assetUrl: string) => {
+    setPhotoError('');
+    const previousPhotoUrl = photoUrl;
+    setUploadingPhoto(true);
+    try {
+      const response = await fetch(assetUrl);
+      if (!response.ok) throw new Error('Unable to load sample photo.');
+      const blob = await response.blob();
+      const sampleFile = new File([blob], 'sample-road.jpg', {
+        type: blob.type || 'image/jpeg',
+      });
+      const uploadedUrl = await uploadRoadDamagePhotoFile(sampleFile);
+      if (previousPhotoUrl && previousPhotoUrl !== uploadedUrl) {
+        void deletePendingUploadedPhoto(previousPhotoUrl);
+      }
+      setPhotoUrl(uploadedUrl);
+      setPhotoSourceMode('demo_sample');
+      setGalleryLocationConfirmed(true);
+    } catch (err) {
+      setPhotoError(
+        formatFirebaseErrorMessage(
+          err,
+          'Unable to upload road damage photograph.'
+        )
       );
     } finally {
       setUploadingPhoto(false);
@@ -296,14 +328,15 @@ export function NewReportWizard({
         location: locationPayload,
       };
 
-      const res = await createPublicReport(payload, authToken);
+      const res = await createPublicReport(payload);
       setSubmittedResult(res);
       onSubmitted(res.report);
     } catch (err) {
       setSubmitError(
-        err instanceof Error
-          ? err.message
-          : 'Could not submit report. Please check your connection and retry.'
+        formatFirebaseErrorMessage(
+          err,
+          'Could not submit report. Please check your connection and retry.'
+        )
       );
     } finally {
       setSubmitting(false);
@@ -374,7 +407,16 @@ export function NewReportWizard({
       <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-4">
         <button
           type="button"
-          onClick={step === 1 ? onCancel : () => setStep((s) => (s - 1) as 1 | 2 | 3 | 4)}
+          onClick={() => {
+            if (step === 1) {
+              if (photoUrl) {
+                void deletePendingUploadedPhoto(photoUrl);
+              }
+              onCancel();
+            } else {
+              setStep((s) => (s - 1) as 1 | 2 | 3 | 4);
+            }
+          }}
           className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
@@ -466,13 +508,9 @@ export function NewReportWizard({
                     <button
                       key={sample.url}
                       type="button"
-                      onClick={() => {
-                        setPhotoUrl(sample.url);
-                        setPhotoSourceMode('demo_sample');
-                        setGalleryLocationConfirmed(true);
-                        setPhotoError('');
-                      }}
-                      className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:border-blue-400 hover:bg-blue-50"
+                      disabled={uploadingPhoto}
+                      onClick={() => handleSamplePhotoSelected(sample.url)}
+                      className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:border-blue-400 hover:bg-blue-50 disabled:opacity-60"
                     >
                       {sample.label}
                     </button>
@@ -509,6 +547,9 @@ export function NewReportWizard({
                   <button
                     type="button"
                     onClick={() => {
+                      if (photoUrl) {
+                        void deletePendingUploadedPhoto(photoUrl);
+                      }
                       setPhotoUrl('');
                       setPhotoSourceMode(null);
                     }}

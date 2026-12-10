@@ -83,7 +83,7 @@ export default function PortalHome() {
                 Department Web Dashboard
               </h2>
               <p className="mt-2 text-sm text-slate-300 leading-relaxed">
-                For authorized Road Safety Department teams to triage reports, inspect coordinates on Google Maps, dispatch repair units, and manage internal notes.
+                For authorized Road Safety Department teams to triage reports, inspect coordinates on OpenFreeMap, dispatch repair units, and manage internal notes.
               </p>
               <p className="mt-3 text-xs text-slate-400 flex items-center gap-1.5">
                 <MapPin className="h-3.5 w-3.5 text-blue-300 shrink-0" aria-hidden="true" />

@@ -1,11 +1,13 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, MapPin, Clock, Users } from 'lucide-react';
 import {
   ISSUE_TYPE_LABELS,
   LOCATION_SOURCE_LABELS,
+  type ActivityEntry,
   type PublicRoadReport,
 } from '../../shared/schema';
 import { formatLocalDateTime } from '../../shared/reportLogic';
+import { fetchPublicReportActivity } from '../api';
 import { SeverityBadge, StatusBadge } from '../../shared-ui/CivicBadges';
 import { ReportPhoto } from '../../shared-ui/ReportPhoto';
 import { IndiaInteractiveMap } from '../../shared-ui/IndiaInteractiveMap';
@@ -16,8 +18,25 @@ interface PublicReportDetailProps {
 }
 
 export function PublicReportDetail({ report, onBack }: PublicReportDetailProps) {
+  const [activity, setActivity] = useState<ActivityEntry[]>(report.activityHistory);
   const hasCoords =
     report.location.latitude !== null && report.location.longitude !== null;
+
+  useEffect(() => {
+    let active = true;
+    fetchPublicReportActivity(report.id)
+      .then((entries) => {
+        if (active && entries.length > 0) {
+          setActivity(entries);
+        }
+      })
+      .catch(() => {
+        // Retain initial timeline summary if subcollection has no extra entries yet
+      });
+    return () => {
+      active = false;
+    };
+  }, [report.id]);
 
   return (
     <div className="mx-auto max-w-3xl space-y-5">
@@ -123,7 +142,7 @@ export function PublicReportDetail({ report, onBack }: PublicReportDetailProps) 
               <span>Status timeline</span>
             </h3>
             <ol className="mt-3 space-y-3 border-l border-slate-200 pl-4">
-              {report.activityHistory.map((entry) => (
+              {activity.map((entry) => (
                 <li key={entry.id} className="relative">
                   <span
                     className="absolute -left-[21px] top-1.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-blue-700"
