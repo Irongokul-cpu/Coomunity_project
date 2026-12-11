@@ -1,22 +1,21 @@
-# SadakSetu — Civic Road & Waterlogging Reporting Platform (India)
+# SadakSetu — Road Safety Department Operations Dashboard (India)
 
-A connected two-part road safety and civic reporting platform built for Indian municipalities and residents:
+An operations web dashboard built for Indian road safety and municipal departments to review, locate, prioritize, dispatch, and manage road hazard and waterlogging reports across India:
 
-1. **Public Resident App (`/app`)**: Report potholes, waterlogging, broken manholes, uneven roads, or road obstructions with protected photo upload, GPS/manual India map pin placement, severity selection, and status tracking in **My Reports**.
-2. **Road Safety Department Dashboard (`/dashboard`)**: Searchable, filterable operations queue coordinated with an interactive India map, duplicate-report proximity detection, location-quality warnings, team assignment, status triage, private internal staff notes, and invite-only staff access management.
+- **Department Operations Dashboard (`/` & `/dashboard`)**: Searchable, filterable operations queue coordinated with an interactive OpenFreeMap India map, duplicate-report proximity detection, location-quality warnings, department team assignment, status triage, private internal staff notes, and invite-only staff access management.
+- **Backend API (`/api/*`)**: Secure Express API backed by MongoDB + GridFS and Firebase Authentication for server-side token verification and RBAC.
 
 ## Architecture Overview
 
-- **Authentication (Preserved)**: Firebase Authentication (`firebase/auth` on the browser + `firebase-admin` ID token verification on the Express API). Email/Password, Google Sign-In, email verification, and session persistence remain unchanged.
-- **Database & File Storage**: **MongoDB** + **GridFS** via the server-side Express API (`server.ts`, `server/mongoDb.ts`, `server/mongoStore.ts`, `server/imageValidation.ts`). Browser code never connects to MongoDB.
+- **Authentication (Preserved)**: Firebase Authentication (`firebase/auth` on the browser + `firebase-admin` ID token verification on the Express API). Email/Password, Google Sign-In, and session persistence remain unchanged.
+- **Database & File Storage**: **MongoDB** + **GridFS** via the server-side Express API (`server.ts`, `backend/index.ts`, `backend/routes/*`, `backend/middleware/*`, `backend/services/mongoDb.ts`, `backend/services/mongoStore.ts`, `backend/services/imageValidation.ts`, `backend/services/firebaseAdmin.ts`). Browser code never connects to MongoDB.
   - Collections: `road_reports`, `report_activity`, `report_internal_notes`, `citizens`, `staff_directory`, `staff_members`.
   - GridFS bucket: `report_photos` (`report_photos.files` & `report_photos.chunks`) for JPEG, PNG, and WebP road damage photos up to 5 MB, validated by both MIME type and magic bytes.
   - Photos are private and served exclusively via `GET /api/photos/:id` with Firebase ID token verification and report-owner or authorized-staff access checks.
 - **Authorization & RBAC**:
   - Every `/api/*` endpoint verifies `Authorization: Bearer <Firebase ID Token>` with Firebase Admin SDK.
-  - Citizens can only upload photos, submit reports under their verified Firebase UID, and view their own reports/photos/public timeline.
-  - Department staff access uses an invite-only model (`staff_directory` + bootstrapped owner `gokusngh.1234@gmail.com`). Private internal notes are stripped from all public citizen APIs.
-- **Frontend**: React 19, TypeScript, Tailwind CSS v4 (`src/portal/`, `src/mobile-app/`, `src/web-dashboard/`, `src/shared-ui/`), using visibility-aware polling (`10s` + focus refresh) for live updates.
+  - Department staff access uses an invite-only model (`staff_directory` + bootstrapped owner `gokusngh.1234@gmail.com`). Private internal notes are protected on all public endpoints.
+- **Frontend**: React 19, TypeScript, Tailwind CSS v4 under `frontend/apps/staff-dashboard/`, `frontend/shared/`, and `shared/`, using visibility-aware polling (`10s` + focus refresh) for live updates.
 
 ## Environment Setup
 
@@ -62,7 +61,7 @@ Configure one of the following server-side credential methods:
    ```
 3. Run unit tests:
    ```bash
-   npx --yes tsx --test src/shared/reportLogic.test.ts src/shared/authSchema.test.ts server/mongoValidation.test.ts server/firebaseAdmin.test.ts
+   npx --yes tsx --test shared/mapConfig.test.ts shared/reportLogic.test.ts shared/authSchema.test.ts backend/tests/mongoValidation.test.ts backend/tests/firebaseAdmin.test.ts backend/tests/staffAuthFlow.test.ts
    ```
 4. Type-check & build for production:
    ```bash

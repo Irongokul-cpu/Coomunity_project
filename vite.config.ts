@@ -12,21 +12,23 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // Copies frontend/assets into dist/ so root-relative URLs like
+      // "/frontend/assets/images/..." (and legacy "/src/assets/images/...") resolve
+      // in production builds.
       {
-        name: 'copy-unbundled-src-assets',
+        name: 'copy-unbundled-frontend-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) {
             return;
           }
           const distDir = path.resolve(rootDir, 'dist');
-          const srcAssets = path.resolve(rootDir, 'src/assets');
-          const distAssets = path.resolve(distDir, 'src/assets');
-          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          const frontendAssets = path.resolve(rootDir, 'frontend/assets');
+          const distFrontendAssets = path.resolve(distDir, 'frontend/assets');
+          const distLegacySrcAssets = path.resolve(distDir, 'src/assets');
+          if (fs.existsSync(distDir) && fs.existsSync(frontendAssets)) {
+            fs.cpSync(frontendAssets, distFrontendAssets, {recursive: true, force: true});
+            fs.cpSync(frontendAssets, distLegacySrcAssets, {recursive: true, force: true});
           }
         },
       },
@@ -40,7 +42,6 @@ export default defineConfig(() => {
       rollupOptions: {
         input: {
           main: path.resolve(rootDir, 'index.html'),
-          app: path.resolve(rootDir, 'app.html'),
           dashboard: path.resolve(rootDir, 'dashboard.html'),
         },
       },
